@@ -1,0 +1,321 @@
+--- a/src/lib/orders.ts
++++ b/src/lib/orders.ts
+@@ -21,32 +21,34 @@
+   updates?: OrderUpdate[];
+ };
+ 
+-export type StageKey = "paid" | "verified" | "preparing" | "delivered";
++export type StageKey = "awaiting" | "paid" | "verified" | "preparing" | "delivered";
+ 
+-export const STAGES: { key: StageKey; label: string; detail: string; afterMs: number }[] = [
++export const STAGES: { key: StageKey; label: string; detail: string }[] = [
++  {
++    key: "awaiting",
++    label: "Awaiting payment",
++    detail:
++      "We created your order and locked the deal price. Nothing moves until your payment lands and a staff member confirms it.",
++  },
+   {
+     key: "paid",
+     label: "Payment received",
+-    detail: "We logged your payment and locked the deal price for this order.",
+-    afterMs: 0,
++    detail: "We can see your payment. A staff member is checking the amount and reference.",
+   },
+   {
+     key: "verified",
+     label: "Payment verified",
+     detail: "Transaction confirmed on our side — your order moved into the fulfilment queue.",
+-    afterMs: 60_000,
+   },
+   {
+     key: "preparing",
+     label: "Preparing your library",
+     detail: "An agent is activating the title and running the login check.",
+-    afterMs: 3 * 60_000,
+   },
+   {
+     key: "delivered",
+     label: "Delivered",
+     detail: "Your game is ready. Login details are shown below and on Telegram @PixelLoott.",
+-    afterMs: 8 * 60_000,
+   },
+ ];
+ 
+@@ -78,10 +80,21 @@
+ }
+ 
+ export function createOrder(input: Omit<Order, "id" | "placedAt">): Order {
++  const placedAt = Date.now();
+   const order: Order = {
+     ...input,
+     id: `PL-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+-    placedAt: Date.now(),
++    placedAt,
++    manualStage: "awaiting",
++    updates: [
++      {
++        at: placedAt,
++        stage: "awaiting",
++        label: "Awaiting payment",
++        note: "Order created. Send the payment, then our team will verify it manually.",
++        by: "PixelLoot system",
++      },
++    ],
+   };
+   write([order, ...read()]);
+   return order;
+@@ -110,33 +123,17 @@
+   write(orders);
+ }
+ 
+-export function resumeAutoTimeline(id: string) {
+-  const orders = read();
+-  const order = orders.find((o) => o.id === id);
+-  if (!order) return;
+-  delete order.manualStage;
+-  write(orders);
+-}
+-
+-export function stageIndex(order: Order, now: number): number {
+-  if (order.manualStage) {
+-    return Math.max(
+-      0,
+-      STAGES.findIndex((s) => s.key === order.manualStage),
+-    );
+-  }
+-  const elapsed = now - order.placedAt;
+-  let idx = 0;
+-  STAGES.forEach((s, i) => {
+-    if (elapsed >= s.afterMs) idx = i;
+-  });
+-  return idx;
++/** Stage is staff-controlled only — orders never advance on a timer. */
++export function stageIndex(order: Order): number {
++  return Math.max(
++    0,
++    STAGES.findIndex((s) => s.key === (order.manualStage ?? "awaiting")),
++  );
+ }
+ 
+-export function nextStageEta(order: Order, now: number): number | null {
+-  if (order.manualStage) return null;
+-  const next = STAGES.find((s) => order.placedAt + s.afterMs > now);
+-  return next ? order.placedAt + next.afterMs - now : null;
++export function stageTimestamp(order: Order, stage: StageKey): number | null {
++  const hit = (order.updates ?? []).find((u) => u.stage === stage);
++  return hit ? hit.at : null;
+ }
+ 
+ export function orderGames(order: Order): { game: Game; qty: number }[] {
+
+--- a/src/routes/admin.tsx
++++ b/src/routes/admin.tsx
+@@ -10,7 +10,6 @@
+   STAGES,
+   getOrders,
+   orderGames,
+-  resumeAutoTimeline,
+   setOrderStage,
+   stageIndex,
+   subscribeOrders,
+@@ -155,7 +154,8 @@
+       ) : (
+         <div className="mt-8 grid gap-5">
+           {orders.map((order) => {
+-            const idx = stageIndex(order, now);
++            void now;
++            const idx = stageIndex(order);
+             const games = orderGames(order);
+             const log = [...(order.updates ?? [])].reverse();
+             return (
+@@ -176,9 +176,7 @@
+                   </div>
+                   <div className="text-right">
+                     <p className="neon-text text-xl font-extrabold">{inr(order.total)}</p>
+-                    <p className="text-[11px] text-muted-foreground">
+-                      {order.manualStage ? "Manual control" : "Auto timeline"}
+-                    </p>
++                    <p className="text-[11px] text-muted-foreground">Staff controlled</p>
+                   </div>
+                 </div>
+ 
+@@ -193,11 +191,6 @@
+                       {s.label}
+                     </Button>
+                   ))}
+-                  {order.manualStage && (
+-                    <Button size="sm" variant="ghost" onClick={() => resumeAutoTimeline(order.id)}>
+-                      Resume auto
+-                    </Button>
+-                  )}
+                 </div>
+ 
+                 <div className="mt-3 flex gap-2">
+
+--- a/src/routes/checkout.tsx
++++ b/src/routes/checkout.tsx
+@@ -131,7 +131,7 @@
+       lines,
+     });
+     clear();
+-    toast.success("Order placed! Tracking your delivery live.");
++    toast.success("Order created — send the payment to start fulfilment.");
+     void navigate({ to: "/orders/$id", params: { id: order.id } });
+   };
+ 
+
+--- a/src/routes/orders.$id.tsx
++++ b/src/routes/orders.$id.tsx
+@@ -1,17 +1,15 @@
+ import { useEffect, useState } from "react";
+ import { createFileRoute, Link } from "@tanstack/react-router";
+-import { Check, Loader2, Send, Timer } from "lucide-react";
++import { Check, Clock, Loader2, Send } from "lucide-react";
+ import { Button } from "@/components/ui/button";
+ import { GameCover } from "@/components/GameCover";
+ import { inr } from "@/lib/games";
+-import { useNow } from "@/lib/useNow";
+ import {
+   STAGES,
+-  formatCountdown,
+   getOrder,
+-  nextStageEta,
+   orderGames,
+   stageIndex,
++  stageTimestamp,
+   subscribeOrders,
+   type Order,
+ } from "@/lib/orders";
+@@ -39,7 +37,6 @@
+ function OrderDetailPage() {
+   const { id } = Route.useParams();
+   const [order, setOrder] = useState<Order | null | undefined>(undefined);
+-  const now = useNow();
+ 
+   useEffect(() => {
+     const sync = () => setOrder(getOrder(id) ?? null);
+@@ -65,10 +62,10 @@
+     );
+   }
+ 
+-  const idx = stageIndex(order, now);
+-  const eta = nextStageEta(order, now);
++  const idx = stageIndex(order);
+   const games = orderGames(order);
+   const done = idx === STAGES.length - 1;
++  const awaiting = idx === 0;
+ 
+   return (
+     <div className="mx-auto max-w-3xl px-4 py-12">
+@@ -79,20 +76,28 @@
+         Order <span className="neon-text">#{order.id}</span>
+       </h1>
+       <p className="mt-2 text-sm text-muted-foreground">
+-        Paid with {order.methodLabel} · {new Date(order.placedAt).toLocaleString()}
++        {order.methodLabel} · {new Date(order.placedAt).toLocaleString()}
+       </p>
+ 
++      {awaiting && (
++        <div className="mt-6 rounded-2xl border border-destructive/40 bg-destructive/10 p-5">
++          <p className="text-sm font-semibold">Payment not received yet</p>
++          <p className="mt-1 text-xs text-muted-foreground">
++            This order stays on hold until you send {inr(order.total)} with {order.methodLabel} and
++            our team verifies it manually. Nothing is delivered before that.
++          </p>
++        </div>
++      )}
++
+       <div className="glass mt-8 rounded-2xl p-6">
+         <div className="flex flex-wrap items-center gap-3">
+           <span className="flex items-center gap-2 rounded-full bg-primary/20 px-3 py-1 text-xs font-semibold text-neon-cyan">
+             {done ? <Check className="size-3.5" /> : <Loader2 className="size-3.5 animate-spin" />}
+             {STAGES[idx]!.label}
+           </span>
+-          {eta !== null && (
+-            <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+-              <Timer className="size-3.5" /> next update in {formatCountdown(eta)}
+-            </span>
+-          )}
++          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
++            <Clock className="size-3.5" /> updated by our team, never automatically
++          </span>
+         </div>
+ 
+         <ol className="mt-6 grid gap-5">
+@@ -124,11 +129,15 @@
+                     {stage.label}
+                   </p>
+                   <p className="mt-1 text-xs text-muted-foreground">{stage.detail}</p>
+-                  {state !== "todo" && (
+-                    <p className="mt-1 font-mono text-[11px] text-neon-cyan">
+-                      {new Date(order.placedAt + stage.afterMs).toLocaleTimeString()}
+-                    </p>
+-                  )}
++                  {state !== "todo" &&
++                    (() => {
++                      const at = stageTimestamp(order, stage.key);
++                      return at ? (
++                        <p className="mt-1 font-mono text-[11px] text-neon-cyan">
++                          {new Date(at).toLocaleTimeString()}
++                        </p>
++                      ) : null;
++                    })()}
+                 </div>
+               </li>
+             );
+@@ -171,13 +180,13 @@
+                   done ? "bg-primary/20 text-neon-cyan" : "bg-secondary text-muted-foreground"
+                 }`}
+               >
+-                {done ? "Delivered" : "In progress"}
++                {done ? "Delivered" : awaiting ? "On hold" : "In progress"}
+               </span>
+             </div>
+           ))}
+         </div>
+         <div className="mt-5 flex items-baseline justify-between border-t border-border pt-4">
+-          <span className="text-sm font-semibold">Total paid</span>
++          <span className="text-sm font-semibold">{awaiting ? "Total due" : "Total paid"}</span>
+           <span className="neon-text text-2xl font-extrabold">{inr(order.total)}</span>
+         </div>
+       </div>
+@@ -189,7 +198,9 @@
+         <p className="mt-2 text-sm text-muted-foreground">
+           {done
+             ? "An agent has finished activation. Confirm receipt on Telegram and we’ll walk you through the first login."
+-            : "Keep this page open — each step updates automatically as our team works through your order."}
++            : awaiting
++              ? "Send the payment, then share your transaction reference with us. A staff member confirms it and this page moves to the next step."
++              : "Keep this page open — each step updates the moment our team confirms it."}
+         </p>
+         <Button asChild className="mt-4">
+           <a href="https://t.me/PixelLoott" target="_blank" rel="noopener noreferrer">
+
+--- a/src/routes/orders.index.tsx
++++ b/src/routes/orders.index.tsx
+@@ -4,7 +4,6 @@
+ import { Button } from "@/components/ui/button";
+ import { GameCover } from "@/components/GameCover";
+ import { inr } from "@/lib/games";
+-import { useNow } from "@/lib/useNow";
+ import {
+   STAGES,
+   getOrders,
+@@ -37,7 +36,6 @@
+ 
+ function OrdersPage() {
+   const [orders, setOrders] = useState<Order[]>([]);
+-  const now = useNow();
+ 
+   useEffect(() => {
+     const sync = () => setOrders(getOrders());
+@@ -67,7 +65,7 @@
+       ) : (
+         <div className="mt-8 grid gap-4">
+           {orders.map((order) => {
+-            const idx = stageIndex(order, now);
++            const idx = stageIndex(order);
+             const stage = STAGES[idx]!;
+             const games = orderGames(order);
+             const pct = Math.round((idx / (STAGES.length - 1)) * 100);
